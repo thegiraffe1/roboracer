@@ -1,0 +1,15 @@
+experiment:
+  map: porto_odom_trial
+  laps: 5
+  warmup_laps: 1
+components:
+  localization:
+    type: mcl
+    params: {}
+  controller:
+    type: map2
+    params:
+      speed_scale: 0.5
+      max_speed: 3.0
+logging:
+  level: basic

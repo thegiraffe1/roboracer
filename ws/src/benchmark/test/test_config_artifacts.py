@@ -89,6 +89,36 @@ def test_managed_startup_maps_parameters_and_remaps_command_owner(controller):
     assert control[-2:] == ['-r', '/drive:=/benchmark/requested_drive']
 
 
+def test_map2_uses_solver_environment_and_gated_commands(monkeypatch):
+    import shlex
+    from benchmark.collector.adapters import controller_node
+    monkeypatch.setenv('ACADOS_SOURCE_DIR', '/opt/custom acados')
+    monkeypatch.setenv('LD_LIBRARY_PATH', '/ros/lib')
+    supplied = configuration()
+    supplied['components']['controller'] = {
+        'type': 'map2', 'params': {'speed_scale': 0.5, 'max_speed': 3}}
+    config = resolve(supplied)
+    params = controller_parameters(config, {'wheelbase': .33}, '/assets/raceline.csv')
+    assert params['use_sim_time'] is True
+    assert params['pose_topic'] == '/localized_pose'
+    assert params['max_speed'] == 3.0
+    _, command = managed_commands(config, '/run/controller.yaml')
+    assert command[:3] == ['ros2', 'run', '--prefix']
+    assert shlex.split(command[3]) == [
+        'env', 'ACADOS_SOURCE_DIR=/opt/custom acados',
+        'LD_LIBRARY_PATH=/opt/custom acados/lib:/ros/lib', '/opt/map2_venv/bin/python3']
+    assert command[4:6] == ['control', controller_node('map2')]
+    assert command[-2:] == ['-r', '/drive:=/benchmark/requested_drive']
+
+
+@pytest.mark.parametrize('max_speed', [0, 0.1, -1])
+def test_map2_rejects_invalid_model_speed_bound(max_speed):
+    supplied = configuration()
+    supplied['components']['controller'] = {'type': 'map2', 'params': {'max_speed': max_speed}}
+    with pytest.raises(ValueError):
+        resolve(supplied)
+
+
 @pytest.mark.parametrize('collection_root', ['runs', 'attempts'])
 def test_recovery_is_explicit_exclusive_and_never_changes_original(tmp_path, collection_root):
     import fcntl

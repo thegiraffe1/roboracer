@@ -10,7 +10,7 @@ import time
 import yaml
 
 from .artifacts import finalize, git_snapshot, unique_directory, utc, write_json, promote_attempt
-from .adapters import controller_parameters, managed_commands
+from .adapters import controller_parameters, managed_commands, controller_node
 from .lifecycle import Health, RestConfirmation, MotionEvidence
 from .process import Process
 from .topics import BASE, NS, REQUESTED, profile, stamp_ns, subscription_qos, valid
@@ -314,7 +314,7 @@ def run(config, args, *, on_finalized=None):
         if node.get_publishers_info_by_topic('/drive'):
             raise Abort('preflight_existing_drive_publisher')
         names = node.get_node_names()
-        blocked = {'cartographer_node', 'localization_gate', 'mcl', 'pure_pursuit_node', 'map_node',
+        blocked = {'cartographer_node', 'localization_gate', 'mcl', 'pure_pursuit_node', 'map_node', 'map2_node',
                    'benchmark_gate', 'benchmark_recorder'}
         if config['experiment']['mode'] == 'managed' and blocked.intersection(names):
             raise Abort('preflight_existing_algorithm_nodes:'+','.join(sorted(blocked.intersection(names))))
@@ -427,7 +427,7 @@ def run(config, args, *, on_finalized=None):
                 'durability': str(e.qos_profile.durability)} for e in node.get_publishers_info_by_topic(topic)]
         metadata['resolved_parameters'] = {}
         for name in ('fast_bridge', 'adapter', 'wheel_odom', 'localization_gate' if localizer == 'cartographer' else 'mcl',
-                     'map_node' if config['components'].get('controller', {}).get('type') == 'map' else 'pure_pursuit_node'):
+                     controller_node(config['components'].get('controller', {}).get('type'))):
             import subprocess
             if name not in node.get_node_names():
                 metadata['resolved_parameters'][name] = {'unavailable': 'node not present'}

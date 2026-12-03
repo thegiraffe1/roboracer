@@ -118,6 +118,8 @@ def test_race_launch_selects_one_controller_and_rejects_unsupported_modes():
     assert choose(context, include) == ['map.launch.py']
     context.launch_configurations['controller'] = 'pure_pursuit'
     assert choose(context, include) == ['pure_pursuit.launch.py']
+    context.launch_configurations['controller'] = 'pp'
+    assert choose(context, include) == ['pure_pursuit.launch.py']
     context.launch_configurations['controller'] = 'map'
     context.launch_configurations['avoid'] = 'true'
     with pytest.raises(ValueError, match='avoid'):
@@ -125,3 +127,24 @@ def test_race_launch_selects_one_controller_and_rejects_unsupported_modes():
     context.launch_configurations['controller'] = 'unknown'
     with pytest.raises(ValueError, match='controller'):
         choose(context, include)
+
+
+@pytest.mark.parametrize('max_speed, expected', [('0.0', '3.0'), ('2.0', '2.0')])
+def test_race_launch_map2_preserves_model_bound_and_clock(max_speed, expected):
+    from launch.utilities import normalize_to_list_of_substitutions, perform_substitutions
+    path = os.path.join(os.path.dirname(__file__), '..', 'launch', 'race.launch.py')
+    choose = runpy.run_path(path)['controller_launch']
+    context = LaunchContext()
+    context.launch_configurations.update(
+        controller='map2', avoid='false', max_speed=max_speed, track='test',
+        pose_topic='/localized_pose', speed_scale='0.5', use_sim_time='true')
+    actions = choose(context, lambda *args: pytest.fail('MAP2 should use its dedicated launch'))
+    assert len(actions) == 1
+    args = {key: perform_substitutions(context, normalize_to_list_of_substitutions(value))
+            for key, value in actions[0].launch_arguments}
+    assert args['max_speed'] == expected
+    assert args['use_sim_time'] == 'true'
+    assert args['pose_topic'] == '/localized_pose'
+    context.launch_configurations['avoid'] = 'true'
+    with pytest.raises(ValueError, match='avoid'):
+        choose(context, None)

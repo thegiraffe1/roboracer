@@ -85,14 +85,30 @@ pose. It uses `/autodrive/reset_command` and requires the reset event.
 
 ## Managed and metadata-only components
 
-The managed adapters support MAP and pure pursuit with Cartographer or MCL.
+The managed adapters support MAP, MAP2 and pure pursuit with Cartographer or MCL.
 Controller parameters are explicitly typed/mapped in `collector/config.py`;
 MCL maps `particles` and `seed` (-1 retains its nondeterministic default), while Cartographer has no extra managed
 parameters. Unknown managed types/parameters fail validation. Optional
 components with `managed: false` may have arbitrary JSON-compatible parameters;
 these are metadata, not instructions to configure ROS. There is no general
-component launcher. Online avoidance and MPC/MPCC launch adapters are currently
+component launcher. Online avoidance and other MPC/MPCC launch adapters are currently
 unsupported; they must not be represented as managed components.
+
+MAP2 runs in `/opt/map2_venv` with the same acados environment as
+`control/map2.launch.py`, with commands remapped through the benchmark gate.
+Install its dependencies with `bash src/control/docker/install_map2_deps.sh`
+if this container predates the MAP2 Docker setup, then rebuild/source `control`
+and `benchmark`. `ACADOS_SOURCE_DIR` may override `/opt/acados`.
+The example uses `porto_odom_trial`, MCL, speed scale 0.5, a 3 m/s model bound,
+one warmup lap and five measured laps:
+
+```bash
+ros2 run benchmark benchmark run --config map2 --run-id map2 --analyze
+```
+
+Override `experiment.map` for another saved track. Managed MAP2 accepts
+`speed_scale` and `max_speed`; an explicit model bound must exceed 0.1 m/s.
+Omitting them preserves the node defaults (0.5 and 3 m/s).
 
 `experiment.mode: manual` requires all components to be metadata-only. Start
 the external localizer/controller yourself, remapping the controller's `/drive`

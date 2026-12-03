@@ -21,6 +21,7 @@ DEFAULTS = {
 }
 COMMON = {'speed_scale': float, 'max_speed': float}
 CONTROLLERS = {
+    'map2': {**COMMON},
     'map': {**COMMON, 'lookahead_slope': float, 'lookahead_offset': float,
             'lookahead_min': float, 'lookahead_max': float, 'steering_rate_limit': float,
             'update_rate': float},
@@ -130,6 +131,8 @@ def resolve(requested, overrides=()):
                 raise ValueError(f'{name}.{key} must be positive')
             if key == 'max_speed' and value < 0:
                 raise ValueError('max_speed cannot be negative')
+            if component['type'] == 'map2' and key == 'max_speed' and value <= 0.1:
+                raise ValueError('MAP2 max_speed must exceed its 0.1 m/s model minimum')
             if key == 'seed' and value < -1:
                 raise ValueError('seed must be -1 (random) or nonnegative')
     if exp['mode'] == 'managed':
