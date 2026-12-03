@@ -9,11 +9,12 @@ vesc_to_odom publishes /odom from the VESC instead and this node is not launched
   speed    = distance over the last speed_window seconds  (sim frames arrive unevenly, so
              a single-frame difference is noisy)
   yaw rate = IMU gyro z (use_imu_yaw_rate, default), or the bicycle model
-             speed * tan(steering angle) / wheelbase, which reads only ~55% of the sim's real
-             turn rate (measured on Porto) and made Cartographer drift in hairpins
+             speed * tan(steering angle) / wheelbase. The simulator's steering
+             feedback is already in radians; applying the steering-lock scale
+             a second time made this fallback read roughly half the real yaw rate.
 
 Subscribed (vehicle_ns = /autodrive/roboracer_1):
-  left_encoder, right_encoder (JointState, cumulative wheel angle in rad), steering (Float32, -1..1),
+  left_encoder, right_encoder (JointState, cumulative wheel angle in rad), steering (Float32, rad),
   imu (Imu)
 """
 import math
@@ -29,6 +30,8 @@ from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Imu, JointState
 from std_msgs.msg import Float32
 from tf2_ros import TransformBroadcaster
+
+from autodrive_bridge.single_instance import DuplicateGuard, exit_with_parent, topic_publishers
 
 
 def reset_jump(a, b, wheel_radius, max_speed):
@@ -69,6 +72,11 @@ class WheelOdom(Node):
 
         self.odom_pub = self.create_publisher(Odometry, '/odom', 10)
         self.tf = TransformBroadcaster(self)
+        # Two wheel_odoms (an overlapping bridge restart) published /odom and TF odom -> base_link with
+        # the same stamps, and Cartographer aborted: a second one integrates but publishes nothing
+        # while the first runs.
+        self.guard = DuplicateGuard(self, '/odom and TF odom -> base_link',
+                                    lambda: topic_publishers(self, '/odom'))
 
         self.left = None
         self.prev = None              # (t, left angle, right angle), last received
@@ -82,7 +90,7 @@ class WheelOdom(Node):
         self.x = self.y = self.yaw = 0.0
 
     def steering_cb(self, msg):
-        self.steer = float(msg.data) * self.max_steer
+        self.steer = float(msg.data)
 
     def imu_cb(self, msg):
         self.gyro_z = msg.angular_velocity.z
@@ -145,6 +153,8 @@ class WheelOdom(Node):
         yaw_rate = self.gyro_z if gyro else speed * curvature
         qz, qw = math.sin(self.yaw / 2.0), math.cos(self.yaw / 2.0)
 
+        if not self.guard.ok:
+            return
         odom = Odometry()
         odom.header.stamp = stamp
         odom.header.frame_id = 'odom'
@@ -169,6 +179,7 @@ class WheelOdom(Node):
 
 
 def main():
+    exit_with_parent()
     rclpy.init()
     node = WheelOdom()
     try:

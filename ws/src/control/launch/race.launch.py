@@ -1,7 +1,9 @@
-"""Race a mapped track: localization + selected raceline controller.
+"""Race a mapped track with localization and pure pursuit, MAP, or MAP2.
 
     ros2 launch control race.launch.py track:=<name> [speed_scale:=0.5] [max_speed:=0.0] [pose_topic:=/localized_pose]
-        [avoid:=false] [localizer:=cartographer|mcl] [controller:=pp|map2]
+        [controller:=pp|pure_pursuit|map|map2] [avoid:=false] [localizer:=cartographer|mcl]
+        [adaptive_lookahead:=true] [adaptive_lookahead_cut:=0.1]
+        [adaptive_lookahead_min_time:=0.25] [log_laps:=true]
 
 Needs tracks/<name>/map.pbstream (map.yaml for localizer:=mcl) and raceline.csv (ws/scripts/map_track.sh
 <name>), and the car at the pose mapping started from (ws/scripts/race.sh resets the sim car there).
@@ -10,6 +12,10 @@ particle cloud has converged), so the car waits for that. localizer:=mcl is the 
 (perception mcl.launch.py); the default is Cartographer pure localization.
 avoid:=true also starts planning's obstacle_spliner_node on the track's raceline and map, and pure
 pursuit follows its /local_path around obstacles the map did not have (stopping when there is none).
+adaptive_lookahead:=true (the default) caps pure pursuit's lookahead by the curvature of the raceline ahead (see
+pure_pursuit_node), for tight corners at full speed.
+log_laps:=true (the default) starts control's lap_logger_node: one CSV row per lap in tracks/<name>/runs/
+(compare runs with `ros2 run control lap_report <name>`).
 """
 import os
 
@@ -17,29 +23,11 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.conditions import IfCondition, UnlessCondition
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
-from launch_ros.actions import Node
+from launch_ros.actions import Node, SetParameter
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
 
 from perception.tracks import track_dir
-
-
-def controller(context):
-    name = LaunchConfiguration('controller').perform(context)
-    avoid = LaunchConfiguration('avoid').perform(context).lower() in ('true', '1')
-    if name == 'map2' and avoid:
-        raise ValueError('MAP2 does not support avoid:=true')
-    args = {key: LaunchConfiguration(key) for key in ('track', 'pose_topic', 'speed_scale')}
-    cap = LaunchConfiguration('max_speed').perform(context)
-    if name == 'map2':
-        # MAP2 requires a finite model speed bound. Preserve its 3 m/s default
-        # when the shared race argument uses PP's zero/no-cap sentinel.
-        args['max_speed'] = '3.0' if float(cap) == 0. else cap
-    else:
-        args.update(max_speed=cap, avoid=LaunchConfiguration('avoid'))
-    filename = 'map2.launch.py' if name == 'map2' else 'pure_pursuit.launch.py'
-    return [IncludeLaunchDescription(
-        PathJoinSubstitution([FindPackageShare('control'), 'launch', filename]),
-        launch_arguments=args.items())]
 
 
 def obstacle_spliner(context):
@@ -53,17 +41,51 @@ def obstacle_spliner(context):
     }])]
 
 
+def controller_launch(context, include):
+    controller = LaunchConfiguration('controller').perform(context)
+    if controller in ('pp', 'pure_pursuit'):
+        return [include('control', 'pure_pursuit.launch.py', [
+            'track', 'pose_topic', 'speed_scale', 'max_speed', 'avoid',
+            'adaptive_lookahead', 'adaptive_lookahead_cut', 'adaptive_lookahead_min_time'])]
+    if controller == 'map':
+        if LaunchConfiguration('avoid').perform(context).lower() in ('true', '1'):
+            raise ValueError('MAP does not support avoid:=true')
+        return [include('control', 'map.launch.py', ['track', 'pose_topic', 'speed_scale', 'max_speed'])]
+    if controller == 'map2':
+        if LaunchConfiguration('avoid').perform(context).lower() in ('true', '1'):
+            raise ValueError('MAP2 does not support avoid:=true')
+        cap = LaunchConfiguration('max_speed').perform(context)
+        args = {key: LaunchConfiguration(key) for key in
+                ('track', 'pose_topic', 'speed_scale', 'use_sim_time')}
+        args['max_speed'] = '3.0' if float(cap) == 0. else cap
+        return [IncludeLaunchDescription(
+            PathJoinSubstitution([FindPackageShare('control'), 'launch', 'map2.launch.py']),
+            launch_arguments=args.items())]
+    raise ValueError('controller must be pp, pure_pursuit, map, or map2')
+
+
+def lap_logger(context):
+    if LaunchConfiguration('log_laps').perform(context).lower() not in ('true', '1'):
+        return []
+    return [Node(package='control', executable='lap_logger_node', output='screen', parameters=[{
+        k: LaunchConfiguration(k)
+        for k in ('track', 'pose_topic', 'controller', 'speed_scale', 'max_speed', 'localizer', 'avoid')
+    }])]
+
+
 def generate_launch_description():
     def include(package, launch_file, args, condition=None):
         return IncludeLaunchDescription(
             PathJoinSubstitution([FindPackageShare(package), 'launch', launch_file]),
-            launch_arguments={a: LaunchConfiguration(a) for a in args}.items(), condition=condition)
+            launch_arguments={a: LaunchConfiguration(a) for a in ['use_sim_time', *args]}.items(), condition=condition)
 
     use_mcl = PythonExpression(["'", LaunchConfiguration('localizer'), "' == 'mcl'"])
 
     return LaunchDescription([
+        DeclareLaunchArgument('use_sim_time', default_value='true'),
+        SetParameter(name='use_sim_time', value=ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool)),
         DeclareLaunchArgument('track', description='track name under ws/tracks/'),
-        DeclareLaunchArgument('controller', default_value='pp', choices=['pp', 'map2'],
+        DeclareLaunchArgument('controller', default_value='pp', choices=['pp', 'pure_pursuit', 'map', 'map2'],
                               description='raceline controller'),
         DeclareLaunchArgument('pose_topic', default_value='/localized_pose',
                               description="a localizer's PoseStamped in the map frame"),
@@ -73,8 +95,17 @@ def generate_launch_description():
                               description='avoid obstacles the map did not have (obstacle_spliner_node)'),
         DeclareLaunchArgument('localizer', default_value='cartographer',
                               description='cartographer: pure localization on map.pbstream; mcl: particle filter on map.yaml'),
-        OpaqueFunction(function=controller),
+        DeclareLaunchArgument('adaptive_lookahead', default_value='true',
+                              description='cap the lookahead by the curvature of the raceline'),
+        DeclareLaunchArgument('adaptive_lookahead_cut', default_value='0.1',
+                              description='with adaptive_lookahead: corner cut [m], lookahead <= sqrt(2 cut / kappa)'),
+        DeclareLaunchArgument('adaptive_lookahead_min_time', default_value='0.25',
+                              description='with adaptive_lookahead: but lookahead >= min_time x speed [s]'),
+        DeclareLaunchArgument('log_laps', default_value='true',
+                              description='time every lap and write tracks/<track>/runs/<time>.csv (lap_logger_node)'),
         include('perception', 'localization.launch.py', ['track'], UnlessCondition(use_mcl)),
         include('perception', 'mcl.launch.py', ['track'], IfCondition(use_mcl)),
+        OpaqueFunction(function=lambda context: controller_launch(context, include)),
         OpaqueFunction(function=obstacle_spliner),
+        OpaqueFunction(function=lap_logger),
     ])

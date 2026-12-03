@@ -19,8 +19,10 @@ Subscribed:
   throttle_command, steering_command, /autodrive/reset_command
 """
 import base64
+import errno
 import gzip
 import math
+import json
 import signal
 import threading
 import time
@@ -29,6 +31,7 @@ from io import BytesIO
 import gevent
 import numpy as np
 import rclpy
+from rclpy.clock import Clock as RclClock, ClockType
 import socketio
 from cv_bridge import CvBridge
 from gevent import pywsgi
@@ -41,6 +44,13 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import Imu, JointState, LaserScan, Image
 from std_msgs.msg import Bool, Float32, Int32, String
+from builtin_interfaces.msg import Time
+from rosgraph_msgs.msg import Clock
+
+from autodrive_bridge.single_instance import exit_with_parent
+from autodrive_bridge.frame_trace import FrameTrace, compact_payload
+from autodrive_bridge.steady_time import SteadyEpoch
+from autodrive_bridge.wheel_contact import decode_contact
 
 
 GRAVITY = 9.80665   # m/s^2
@@ -58,6 +68,11 @@ def is_jump(prev, cur, slack=1.0, margin=1.5):
     return math.hypot(cur[1] - prev[1], cur[2] - prev[2]) > slack + margin * min(prev[3], cur[3]) * dt
 
 
+def finite_or_zero(x):
+    """A command for the sim: NaN or inf would go out as 'nan' / 'inf'."""
+    return x if math.isfinite(x) else 0.0
+
+
 def gravity_in_body(q):
     """+g along world z, expressed in the body frame of orientation q = (x, y, z, w)."""
     x, y, z, w = q
@@ -65,7 +80,8 @@ def gravity_in_body(q):
 
 
 class FastBridge:
-    def __init__(self):
+    def __init__(self, clock_active=True):
+        self.clock_active = clock_active
         self.node = rclpy.create_node('fast_bridge')   # same name as in autodrive_launch.py
         p = self.node.declare_parameter
         ns = p('vehicle_ns', '/autodrive/roboracer_1').value
@@ -77,6 +93,20 @@ class FastBridge:
         self.cmd_timeout = p('cmd_timeout', 0.5).value   # s without a command -> reply zeros (stops the car)
         self.publish_restricted_topics = p('publish_restricted_topics', True).value
         self.publish_camera = p('publish_camera', False).value
+        self.publish_wheel_slip = p('publish_wheel_slip', False).value
+        self.slip_pub = self.node.create_publisher(String, ns+'/wheel_slip', 10) if self.publish_wheel_slip else None
+        self.publish_wheel_contact = p('publish_wheel_contact', False).value
+        self.contact_pub = self.node.create_publisher(String, ns+'/wheel_contact', 10) if self.publish_wheel_contact else None
+        self.steady_epoch = SteadyEpoch() if p('publish_clock', False).value else None
+        if self.steady_epoch:
+            self.clock_lock = threading.Lock()
+            self.clock_pub = self.node.create_publisher(Clock, '/clock',
+                QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+            self.clock_timer = self.node.create_timer(.01, self.publish_clock,
+                clock=RclClock(clock_type=ClockType.STEADY_TIME))
+        trace_path = p('frame_trace_path', '').value
+        self.trace = FrameTrace(trace_path) if trace_path else None
+        p('frame_trace_enabled', bool(trace_path))
         qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
                          history=HistoryPolicy.KEEP_LAST, depth=1)
         n = self.node
@@ -134,12 +164,12 @@ class FastBridge:
 
     def _throttle_cb(self, msg):
         with self.lock:
-            self.throttle_cmd = float(msg.data)
+            self.throttle_cmd = finite_or_zero(float(msg.data))
             self.last_cmd_t = time.monotonic()
 
     def _steering_cb(self, msg):
         with self.lock:
-            self.steering_cmd = float(msg.data)
+            self.steering_cmd = finite_or_zero(float(msg.data))
             self.last_cmd_t = time.monotonic()
 
     def _reset_cb(self, msg):
@@ -174,8 +204,29 @@ class FastBridge:
 
     def on_frame(self, d):
         t_in = time.perf_counter()
-        stamp = self.node.get_clock().now().to_msg()
+        contact_arrival_monotonic_ns = time.monotonic_ns() if self.contact_pub else None
+        stamp = self.publish_clock() if self.steady_epoch else self.node.get_clock().now().to_msg()
         P = self.pub
+        if self.slip_pub and 'V1 Wheel Slip' in d:
+            try:
+                values = [float(v) for v in d['V1 Wheel Slip'].split()]
+                if len(values) != 12 or not all(math.isfinite(v) for v in values) or any(values[i] not in (0., 1.) for i in (0, 3, 6, 9)):
+                    raise ValueError('expected four finite grounded/forward/sideways triples')
+                self.slip_pub.publish(String(data=json.dumps(dict(
+                    stamp_ns=stamp.sec*1000000000+stamp.nanosec,
+                    wheels=[dict(name=name, grounded=bool(values[3*i]), forward=values[3*i+1], sideways=values[3*i+2])
+                            for i, name in enumerate(('front_left', 'front_right', 'rear_left', 'rear_right'))]))))
+            except (ValueError, TypeError, AttributeError) as exc:
+                self.node.get_logger().warning('Invalid wheel slip telemetry: '+str(exc), throttle_duration_sec=5.)
+        if self.contact_pub and 'V1 Wheel Contact' in d:
+            try:
+                contact = decode_contact(d['V1 Wheel Contact'])
+                # Arrival stamp matches this bridge frame; source clock remains separate.
+                contact['stamp_ns'] = stamp.sec*1000000000+stamp.nanosec
+                contact['arrival_monotonic_ns'] = contact_arrival_monotonic_ns
+                self.contact_pub.publish(String(data=json.dumps(contact, allow_nan=False)))
+            except (ValueError, TypeError, RecursionError) as exc:
+                self.node.get_logger().warning('Invalid wheel contact telemetry: '+str(exc), throttle_duration_sec=5.)
         # Restricted only: without ground truth the gate would restart a respawned car at the map origin.
         seen = self.sim_reset(d) if self.publish_restricted_topics else None
         with self.lock:
@@ -219,7 +270,7 @@ class FastBridge:
             P[key].publish(js)
 
         rate = float(d['V1 LIDAR Scan Rate'])
-        if self.new_scan(d['V1 LIDAR Range Array'], enc, rate):
+        if d.get('V1 LIDAR Range Array') and self.new_scan(d['V1 LIDAR Range Array'], enc, rate):
             self.publish_scan(d['V1 LIDAR Range Array'], rate, stamp)
 
         if self.publish_camera:
@@ -251,8 +302,27 @@ class FastBridge:
             P['best_lap_time'].publish(Float32(data=float(d['V1 Best Lap Time'])))
 
         reply = self._reply()
+        if self.trace and self.node.get_parameter('frame_trace_enabled').value:
+            self.trace.add({'arrival_monotonic_ns': int(t_in * 1e9),
+                            'ros_stamp_ns': stamp.sec * 1000000000 + stamp.nanosec,
+                            'bridge_work_ns': int((time.perf_counter() - t_in) * 1e9),
+                            'payload_keys': sorted(d), 'payload': compact_payload(d),
+                            'reply': reply})
         self._stats(t_in)
         return reply
+
+    def stamp(self):
+        sec, nanosec = divmod(self.steady_epoch.now_ns(), 1000000000)
+        return Time(sec=sec, nanosec=nanosec)
+
+    def publish_clock(self):
+        # Timer and websocket callbacks share a publisher: serialize writes so
+        # a preempted timer cannot publish an older time after a sensor frame.
+        with self.clock_lock:
+            stamp = self.stamp()
+            if self.clock_active:
+                self.clock_pub.publish(Clock(clock=stamp))
+            return stamp
 
     def sim_reset(self, d):
         """The reason if this frame shows a sim reset, else None: the collision count changed (a crash
@@ -326,8 +396,9 @@ class FastBridge:
 def main():
     # No rclpy signal handler: it only shut the context down, gevent's loop never saw the signal,
     # and the process outlived ros2 launch (SIGINT, then SIGTERM) with :4567 still bound.
+    exit_with_parent()
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
-    bridge = FastBridge()
+    bridge = FastBridge(clock_active=False)
     executor = SingleThreadedExecutor()
     executor.add_node(bridge.node)
     def spin_until_shutdown():
@@ -370,10 +441,22 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM):
         gevent.signal_handler(sig, lambda: gevent.spawn(stop))
     try:
+        # Own the socket before publishing /clock. A failed overlapping bridge
+        # restart must not inject a different epoch into the running stack.
+        server.start()
+        bridge.clock_active = True
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    except OSError as e:   # the launch ends with this node (autodrive_launch.py)
+        if e.errno != errno.EADDRINUSE:
+            raise
+        bridge.node.get_logger().fatal(f'port {bridge.port} in use: is the old bridge still running? '
+                                       'Stop it first (Ctrl-C in its terminal)')
+        raise SystemExit(1)
     finally:
+        if bridge.trace:
+            bridge.node.get_logger().info(f'frame trace closed: {bridge.trace.close()}')
         # context first: it wakes executor.spin, which would otherwise still be in its wait at exit
         # (std::terminate, exit code -6)
         rclpy.try_shutdown()

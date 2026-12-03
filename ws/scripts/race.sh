@@ -4,6 +4,8 @@
 #   ws/scripts/race.sh <name> [speed_scale:=0.5] [max_speed:=0.0] [pose_topic:=/localized_pose] [avoid:=false]
 #                          [localizer:=mcl]    particle filter on map.yaml instead of Cartographer localization
 #                          [controller:=map2] experimental MAP2 MPC (default: pp)
+#                          [log_laps:=true]     lap times to tracks/<name>/runs/ (compare: ros2 run control lap_report <name>)
+#                          [adaptive_lookahead:=true]   lookahead capped by the raceline's curvature (default; :=false = speed term only)
 #
 # Needs the bridge running and tracks/<name>/ from ws/scripts/map_track.sh <name>.
 # Resets the sim car first: localization starts from the pose mapping started from. The car waits
@@ -18,6 +20,19 @@ for f in map.pbstream raceline.csv; do
     [ -e "$tracks/$name/$f" ] || { echo "$tracks/$name/$f missing; run map-track $name  (scripts/map_track.sh)" >&2; exit 1; }
 done
 
+# which line the car drives (build_raceline's provenance header line), before the launch output buries it
+prov=$(grep -m1 '^# raceline: ' "$tracks/$name/raceline.csv" || true)
+if [ -z "$prov" ]; then
+    echo "WARNING: $tracks/$name/raceline.csv has UNKNOWN provenance (no '# raceline:' line: built before it" \
+         "was recorded, or written by hand); it may not be a converged mintime line. Header:" >&2
+    grep -m2 '^#' "$tracks/$name/raceline.csv" >&2 || true
+elif [[ "$prov" == *'"method": "mintime", "clean": true'* ]]; then
+    echo "Raceline: clean TUM mintime line. $prov"
+else
+    echo "WARNING: $tracks/$name/raceline.csv is NOT a clean TUM mintime line:" >&2
+    echo "$prov" >&2
+fi
+
 reset_sim_car
 
-exec ros2 launch control race.launch.py track:="$name" "$@"
+exec ros2 launch control race.launch.py track:="$name" use_sim_time:="$sim_time" "$@"
