@@ -51,6 +51,7 @@ from autodrive_bridge.single_instance import exit_with_parent
 from autodrive_bridge.frame_trace import FrameTrace, compact_payload
 from autodrive_bridge.steady_time import SteadyEpoch
 from autodrive_bridge.wheel_contact import decode_contact
+from autodrive_bridge.encoder_sample import EncoderSamples
 
 
 GRAVITY = 9.80665   # m/s^2
@@ -93,6 +94,10 @@ class FastBridge:
         self.cmd_timeout = p('cmd_timeout', 0.5).value   # s without a command -> reply zeros (stops the car)
         self.publish_restricted_topics = p('publish_restricted_topics', True).value
         self.publish_camera = p('publish_camera', False).value
+        self.wheel_speed_source = p('wheel_speed_source', 'transport').value
+        if self.wheel_speed_source not in ('transport', 'encoder_velocity'):
+            raise ValueError('wheel_speed_source must be transport or encoder_velocity')
+        self.encoder_samples = EncoderSamples()
         self.publish_wheel_slip = p('publish_wheel_slip', False).value
         self.slip_pub = self.node.create_publisher(String, ns+'/wheel_slip', 10) if self.publish_wheel_slip else None
         self.publish_wheel_contact = p('publish_wheel_contact', False).value
@@ -119,6 +124,7 @@ class FastBridge:
             'left': n.create_publisher(JointState, ns + '/left_encoder', qos),
             'right': n.create_publisher(JointState, ns + '/right_encoder', qos),
         }
+        self.encoder_pub = n.create_publisher(JointState, ns + '/wheel_encoders', qos)
 
         if self.publish_camera:
             self.pub['camera'] = n.create_publisher(Image, ns + '/front_camera', qos)
@@ -268,6 +274,21 @@ class FastBridge:
             js.name = [name]
             js.position = [float(angle)]
             P[key].publish(js)
+
+        if self.wheel_speed_source == 'encoder_velocity':
+            try:
+                sample = self.encoder_samples.decode(d.get('V1 Wheel Encoders'))
+                if sample is not None:
+                    js = JointState()
+                    js.header.stamp = stamp  # Preserve the transport/TF timestamp contract.
+                    js.header.frame_id = 'base_link'
+                    js.name = ['left_encoder', 'right_encoder']
+                    js.position = [float(v) for v in sample['position_rad']]
+                    js.velocity = [float(v) for v in sample['velocity_rad_s']]
+                    self.encoder_pub.publish(js)
+            except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
+                self.node.get_logger().warning('Encoder-rate sample unavailable: '+str(exc),
+                                               throttle_duration_sec=5.)
 
         rate = float(d['V1 LIDAR Scan Rate'])
         if d.get('V1 LIDAR Range Array') and self.new_scan(d['V1 LIDAR Range Array'], enc, rate):

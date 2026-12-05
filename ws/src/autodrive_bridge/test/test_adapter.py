@@ -58,6 +58,28 @@ def drive(node, speed, dt=DT, steer=0.0):
     return node.throttle_pub.data[-1]
 
 
+def test_required_odom_stops_on_monotonic_staleness(node, monkeypatch):
+    import autodrive_bridge.adapter as module
+    receipt = [10.]
+    monkeypatch.setattr(module.time, 'monotonic', lambda: receipt[0])
+    node.require_fresh_odom = True
+    assert drive(node, 1.) == 0.
+    odom = Odometry()
+    odom.twist.twist.linear.x = .5
+    node.odom_cb(odom)
+    assert drive(node, 1.) > 0.
+    receipt[0] += node.odom_timeout + .01
+    # ROS time keeps advancing normally; only the independent receipt age matters.
+    assert drive(node, 1.) == 0.
+    assert node.v_cmd == 0. and node.integral == 0.
+    odom.twist.twist.linear.x = math.nan
+    node.odom_cb(odom)
+    assert drive(node, 1.) == 0.
+    odom.twist.twist.linear.x = 0.
+    node.odom_cb(odom)
+    assert drive(node, 1.) > 0.
+
+
 def test_move_towards():
     assert move_towards(0.0, 4.0, 0.5) == pytest.approx(0.5)
     assert move_towards(4.0, 0.0, 0.5) == pytest.approx(3.5)

@@ -14,6 +14,7 @@ on the car) rather than AutoDRIVE ground truth. The sim throttle is motor torque
 import math
 import signal
 import sys
+import time
 
 import rclpy
 from rclpy.node import Node
@@ -49,6 +50,11 @@ class Adapter(Node):
         p = self.declare_parameter
         self.ns = p('vehicle_ns', '/autodrive/roboracer_1').value
         self.odom_topic = p('odom_topic', '/odom').value
+        self.require_fresh_odom = p('require_fresh_odom', False).value
+        self.odom_timeout = p('odom_timeout', 0.5).value
+        self.last_odom_receipt = None
+        if not math.isfinite(self.odom_timeout) or self.odom_timeout <= 0:
+            raise ValueError('odom_timeout must be finite and positive')
         self.max_steer = p('max_steering_angle', Parameter.Type.DOUBLE).value  # rad at steering_command = 1 (vehicle.yaml)
         if self.max_steer is None:
             raise RuntimeError('max_steering_angle unset: load control/config/vehicle.yaml')
@@ -144,6 +150,7 @@ class Adapter(Node):
         vx = msg.twist.twist.linear.x
         if math.isfinite(vx):   # a NaN speed would make the throttle NaN, clamped to full throttle
             self.vx = vx
+            self.last_odom_receipt = time.monotonic()
 
     def sim_odom_cb(self, msg:Odometry):
         """Sim ground truth, projected to 2D, in the sim world frame ('world', not Cartographer's
@@ -189,6 +196,13 @@ class Adapter(Node):
     def drive_cb(self, msg):
         """Throttle (speed PI + feedforward) and normalized steering for each /drive."""
         if not self.guard.ok:
+            return
+        if self.require_fresh_odom and (self.last_odom_receipt is None or
+                time.monotonic() - self.last_odom_receipt > self.odom_timeout):
+            self.integral = self.v_cmd = 0.0
+            self.last_ctrl_t = None
+            self.throttle_pub.publish(Float32(data=0.0))
+            self.steer_pub.publish(Float32(data=0.0))
             return
         v_ref = float(msg.drive.speed)
         steer = float(msg.drive.steering_angle)

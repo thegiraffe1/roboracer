@@ -296,6 +296,37 @@ sensor/physics timestamp, integrating simulator gyro rate against arrival time
 can over-rotate odometry during slow physics. This mode integrates encoder travel
 and reported steering angle instead, without simulator pose, velocity, or IMU
 orientation feedback. It has bicycle-model error and is not a general gyro timing
-repair. Encoder speed remains averaged encoder travel per transport second;
+repair. Default encoder speed remains averaged encoder travel per transport second;
 transport time must not be interpreted as physics time. The raw gyro and IMU
 interfaces are preserved. Restart the bridge to apply this configuration.
+
+An experimental alternative removes the transport-time denominator from wheel speed:
+
+```bash
+ros2 launch autodrive_bridge autodrive_launch.py wheel_speed_source:=encoder_velocity
+```
+
+This requires the matching Windows plugin with normal `V1 Wheel Encoders` telemetry.
+The plugin samples rear-wheel encoder angles and wheel rotational rates together on
+the Unity main thread, independently of evaluation-only wheel-contact telemetry.
+The bridge exposes the pair as `/autodrive/roboracer_1/wheel_encoders`
+(`sensor_msgs/JointState`, wheel radians and rad/s). Wheel odometry uses radius times
+mean rear-wheel rate for speed, retaining encoder travel and steering for pose.
+`speed_window` applies only to the legacy `transport` mode. The rate mode requires
+`use_imu_yaw_rate: false`; it does not establish IMU acquisition timing.
+
+The rate path accepts only new finite source samples and suppresses repeated or
+stale acquisitions. Missing telemetry never silently falls back to transport-based
+speed. The launch enables a monotonic odometry-receipt watchdog in the adapter:
+missing/invalid feedback stops throttle after 0.5 s even if drive requests continue.
+The existing controller/gate stops and bridge timeout remain active. Native sample
+age is checked at send time; it does not measure Windows-to-container network delay.
+The ordinary bridge `/clock`, ROS sensor headers, TF stamps and independent
+watchdogs retain their transport-time contract.
+
+`wheel_speed_source:=transport` remains the default for old plugins. Encoder rates
+are car-equivalent wheel measurements, not ground-truth chassis velocity. Wheel
+slip can still make wheel speed differ from vehicle speed. Correct wheel feedback
+does not repair MPC model/actuator timing or make all ROS data physics-timestamped.
+MCL still combines odometry speed with transport intervals in frame-jump checks;
+those heuristics require separate validation under slow physics.

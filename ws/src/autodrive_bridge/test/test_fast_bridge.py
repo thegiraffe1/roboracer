@@ -40,6 +40,31 @@ class Record:
         self.data.append(msg.data)
 
 
+def test_coherent_encoder_packet_uses_transport_stamp_and_requires_new_source(bridge):
+    import json
+
+    class Messages:
+        def __init__(self):
+            self.messages = []
+
+        def publish(self, msg):
+            self.messages.append(msg)
+
+    bridge.wheel_speed_source = 'encoder_velocity'
+    bridge.encoder_pub = Messages()
+    data = dict(schema_version=1, session_id='sample', sample_sequence=1, physics_time_s=1.,
+                sample_age_s=.01, position_rad=[1., 2.], velocity_rad_s=[3., 4.])
+    bridge.pub['left'] = left = Messages()
+    frame = dict(FRAME, **{'V1 Wheel Encoders': json.dumps(data)})
+    assert 'V1 Throttle' in bridge.on_frame(frame)
+    msg = bridge.encoder_pub.messages[-1]
+    assert msg.header.stamp == left.messages[-1].header.stamp
+    assert list(msg.position) == [1., 2.] and list(msg.velocity) == [3., 4.]
+    bridge.on_frame(frame)
+    bridge.on_frame(dict(FRAME))
+    assert len(bridge.encoder_pub.messages) == 1  # No legacy fallback on missing rates.
+
+
 @pytest.fixture
 def bridge():
     b = FastBridge()

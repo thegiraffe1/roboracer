@@ -14,7 +14,7 @@ adapter and wheel_odom beside the old ones.
 """
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, Shutdown
-from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 from launch_ros.parameter_descriptions import ParameterValue
@@ -35,6 +35,8 @@ def generate_launch_description():
                               description='shared monotonic transport clock; false uses host wall time'),
         DeclareLaunchArgument('port', default_value='4567'),   # the sim's Connect port
         DeclareLaunchArgument('frame_trace_path', default_value=''),
+        DeclareLaunchArgument('wheel_speed_source', default_value='transport',
+                              choices=['transport', 'encoder_velocity']),
         Node(package='autodrive_bridge', executable='fast_bridge', name='fast_bridge', output='screen',
              parameters=[{'publish_restricted_topics': LaunchConfiguration('publish_restricted_topics'),
                           'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool),
@@ -43,12 +45,18 @@ def generate_launch_description():
                           'publish_wheel_slip': ParameterValue(LaunchConfiguration('publish_wheel_slip'), value_type=bool),
                           'publish_wheel_contact': ParameterValue(LaunchConfiguration('publish_wheel_contact'), value_type=bool),
                           'frame_trace_path': ParameterValue(LaunchConfiguration('frame_trace_path'), value_type=str),
+                          'wheel_speed_source': LaunchConfiguration('wheel_speed_source'),
                           'port': LaunchConfiguration('port')}],
+             # The native rate path is opt-in and requires a matching plugin.
              on_exit=Shutdown(reason='fast_bridge exited')),
         Node(package='autodrive_bridge', executable='adapter', name='adapter', output='screen',
-             parameters=[vehicle, config, {'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool)}]),
+             parameters=[vehicle, config, {'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool),
+                 'require_fresh_odom': ParameterValue(PythonExpression([
+                     "'", LaunchConfiguration('wheel_speed_source'), "' == 'encoder_velocity'"
+                 ]), value_type=bool)}]),
         Node(package='autodrive_bridge', executable='wheel_odom', name='wheel_odom', output='screen',
-             parameters=[vehicle, config, {'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool)}]),
+             parameters=[vehicle, config, {'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool),
+                 'wheel_speed_source': LaunchConfiguration('wheel_speed_source')}]),
         Node(package='foxglove_bridge', executable='foxglove_bridge', name='foxglove_bridge',
              parameters=[{'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool)}]),
     ])

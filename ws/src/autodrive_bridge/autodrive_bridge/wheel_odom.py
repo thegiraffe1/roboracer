@@ -6,8 +6,8 @@ same kinematic bicycle model, so everything downstream is identical on the real 
 vesc_to_odom publishes /odom from the VESC instead and this node is not launched.
 
   distance = mean rear-wheel angle change * wheel_radius   (integrated each frame, exact)
-  speed    = distance over the last speed_window seconds  (sim frames arrive unevenly, so
-             a single-frame difference is noisy)
+  speed    = wheel radius * mean encoder angular velocity in encoder_velocity mode;
+             otherwise distance over the last speed_window transport seconds.
   yaw rate = IMU gyro z (use_imu_yaw_rate, default), or the bicycle model
              speed * tan(steering angle) / wheelbase. The simulator's steering
              feedback is already in radians; applying the steering-lock scale
@@ -16,6 +16,10 @@ vesc_to_odom publishes /odom from the VESC instead and this node is not launched
 Subscribed (vehicle_ns = /autodrive/roboracer_1):
   left_encoder, right_encoder (JointState, cumulative wheel angle in rad), steering (Float32, rad),
   imu (Imu)
+
+Opt-in encoder_velocity mode consumes wheel_encoders (JointState with a coherent pair of
+positions/rates) instead of separate left/right messages. It requires the matching plugin.
+Output /odom and TF retain transport arrival stamps; no physics /clock is introduced.
 """
 import math
 from collections import deque
@@ -45,18 +49,23 @@ def reset_jump(a, b, wheel_radius, max_speed):
 
 
 class WheelOdom(Node):
-    def __init__(self):
-        super().__init__('wheel_odom')
+    def __init__(self, **kwargs):
+        super().__init__('wheel_odom', **kwargs)
         p = self.declare_parameter
         ns = p('vehicle_ns', '/autodrive/roboracer_1').value
         self.wheel_radius = p('wheel_radius', 0.0585).value      # m; calibrated against /ground_truth/odom
         self.speed_window = p('speed_window', 0.1).value         # s
+        self.speed_source = p('wheel_speed_source', 'transport').value
+        if self.speed_source not in ('transport', 'encoder_velocity'):
+            raise ValueError('wheel_speed_source must be transport or encoder_velocity')
         self.wheelbase = p('wheelbase', Parameter.Type.DOUBLE).value           # m (vehicle.yaml)
         self.max_steer = p('max_steering_angle', Parameter.Type.DOUBLE).value  # rad at steering = 1 (vehicle.yaml)
         if self.wheelbase is None or self.max_steer is None:
             raise RuntimeError('wheelbase / max_steering_angle unset: load control/config/vehicle.yaml')
         self.publish_tf = p('publish_tf', True).value            # TF odom -> base_link
         self.use_imu = p('use_imu_yaw_rate', True).value          # gyro yaw rate instead of the bicycle model
+        if self.speed_source == 'encoder_velocity' and self.use_imu:
+            raise ValueError('encoder_velocity requires use_imu_yaw_rate=false; IMU acquisition timing is unverified')
         self.max_speed = p('max_plausible_speed', 30.0).value     # m/s; faster wheel travel = sim reset
         # s; longest gap the gyro is integrated over, per the sim's TimeManager maximum delta time (a
         # sim hitch moves physics at most this far per frame while the wall clock runs on)
@@ -65,8 +74,11 @@ class WheelOdom(Node):
         # AutoDRIVE's bridge publishes RELIABLE / depth 1; match it.
         qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
                          history=HistoryPolicy.KEEP_LAST, depth=1)
-        self.create_subscription(JointState, ns + '/left_encoder', self.left_cb, qos)
-        self.create_subscription(JointState, ns + '/right_encoder', self.right_cb, qos)
+        if self.speed_source == 'encoder_velocity':
+            self.create_subscription(JointState, ns + '/wheel_encoders', self.encoders_cb, qos)
+        else:
+            self.create_subscription(JointState, ns + '/left_encoder', self.left_cb, qos)
+            self.create_subscription(JointState, ns + '/right_encoder', self.right_cb, qos)
         self.create_subscription(Float32, ns + '/steering', self.steering_cb, qos)
         self.create_subscription(Imu, ns + '/imu', self.imu_cb, qos)
 
@@ -81,7 +93,7 @@ class WheelOdom(Node):
         self.left = None
         self.prev = None              # (t, left angle, right angle), last received
         self.last = None              # (t, left angle, right angle), last integrated
-        self.pending = None           # (sample, stamp) waiting for the gyro of its frame
+        self.pending = None           # (sample, stamp, optional encoder speed), waiting for gyro
         self.history = deque()        # (t, distance travelled)
         self.dist = 0.0
         self.steer = 0.0
@@ -106,6 +118,27 @@ class WheelOdom(Node):
             return
         t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         sample = (t, self.left, msg.position[0])
+        self.accept_sample(sample, msg.header.stamp)
+
+    def encoders_cb(self, msg):
+        """A coherent pair: wheel radians and rad/s from the native encoder sensors."""
+        if (msg.header.frame_id != 'base_link' or list(msg.name) != ['left_encoder', 'right_encoder'] or
+                len(msg.position) != 2 or len(msg.velocity) != 2 or
+                not all(math.isfinite(v) for v in [*msg.position, *msg.velocity])):
+            return
+        speed = self.wheel_radius * 0.5 * sum(msg.velocity)
+        if any(abs(v * self.wheel_radius) > self.max_speed for v in msg.velocity):
+            return
+        t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if self.prev is not None and t <= self.prev[0]:
+            return
+        if self.prev is not None and t - self.prev[0] > 0.5:
+            # A stopped/stale source is re-referenced; no unknown-motion step on recovery.
+            self.last = None
+            self.history.clear()
+        self.accept_sample((t, *msg.position), msg.header.stamp, speed)
+
+    def accept_sample(self, sample, stamp, speed=None):
         # Check consecutive samples, not the last integrated one: no IMU comes in reset frames, so
         # that one can be several frames old and a reset after a short drive passed as motion.
         if self.prev is not None and reset_jump(self.prev, sample, self.wheel_radius, self.max_speed):
@@ -116,7 +149,7 @@ class WheelOdom(Node):
             self.last = None
             self.history.clear()
         self.prev = sample
-        self.pending = (sample, msg.header.stamp)
+        self.pending = (sample, stamp, speed)
         self.integrate()
 
     def integrate(self):
@@ -127,7 +160,7 @@ class WheelOdom(Node):
         """
         if self.pending is None:
             return
-        sample, stamp = self.pending
+        sample, stamp, encoder_speed = self.pending
         t = sample[0]
         gyro = self.use_imu and self.gyro_z is not None
         if gyro and self.gyro_t < t:
@@ -149,7 +182,7 @@ class WheelOdom(Node):
         while len(self.history) > 2 and t - self.history[1][0] >= self.speed_window:
             self.history.popleft()
         t0, d0 = self.history[0]
-        speed = (self.dist - d0) / (t - t0) if t > t0 else 0.0
+        speed = encoder_speed if encoder_speed is not None else ((self.dist - d0) / (t - t0) if t > t0 else 0.0)
         yaw_rate = self.gyro_z if gyro else speed * curvature
         qz, qw = math.sin(self.yaw / 2.0), math.cos(self.yaw / 2.0)
 
