@@ -9,11 +9,18 @@ map2_node:
     stop_burst: 1.5
     steering_rate: 2.0    # rad/s
     v_x_min: 0.1
-    v_y_max: 0.2
-    psi_dot_max: 4.0
+    max_acceleration: 0.5
+    max_deceleration: 2.0
     q_n: 100.0
     q_dphi: 30.0
     q_v: 10.0
-    r_vy: 10.0
-    r_psi: 0.1
+    acceleration_cost: 1.0
+    steering_rate_cost: 4.0
     rho: 500.0
+    command_tracking_gain: 1.0  # 1/s, tracking anti-windup for integrated speed target
+    solve_trace_path: ''        # optional exclusive JSONL file; adds logging overhead
+    steering_cost: 1.0
+    terminal_weight: 1.0
+    nlp_solver_type: SQP_RTI
+    nlp_solver_max_iter: 20
+    qp_solver_iter_max: 50

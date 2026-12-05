@@ -21,7 +21,13 @@ DEFAULTS = {
 }
 COMMON = {'speed_scale': float, 'max_speed': float}
 CONTROLLERS = {
-    'map2': {**COMMON},
+    'map2': {**COMMON, 'horizon_nodes': int, 'dt': float,
+             'max_acceleration': float, 'max_deceleration': float, 'steering_rate': float,
+             'q_n': float, 'q_dphi': float, 'q_v': float, 'acceleration_cost': float,
+             'steering_cost': float, 'steering_rate_cost': float, 'rho': float,
+             'terminal_weight': float, 'command_tracking_gain': float,
+             'nlp_solver_type': str, 'nlp_solver_max_iter': int, 'qp_solver_iter_max': int,
+             'solve_trace_path': str},
     'map': {**COMMON, 'lookahead_slope': float, 'lookahead_offset': float,
             'lookahead_min': float, 'lookahead_max': float, 'steering_rate_limit': float,
             'update_rate': float},
@@ -120,6 +126,12 @@ def resolve(requested, overrides=()):
             if key not in allowed:
                 raise ValueError(f'Unmapped managed parameter: {name}.{key}')
             kind = allowed[key]
+            if kind is str:
+                if not isinstance(value, str) or not value:
+                    raise ValueError(f'{name}.{key} must be a nonempty string')
+                if key == 'nlp_solver_type' and value not in ('SQP_RTI', 'SQP'):
+                    raise ValueError('Unsupported MAP2 solver type')
+                continue
             if kind is bool or kind is int:
                 if type(value) is not kind:
                     raise ValueError(f'{name}.{key} must be {kind.__name__}')
@@ -127,8 +139,13 @@ def resolve(requested, overrides=()):
                 raise ValueError(f'{name}.{key} must be finite numeric')
             if kind is float:
                 component['params'][key] = float(value)
-            if kind is not bool and value <= 0 and key not in ('max_speed', 'lookahead_offset', 'seed'):
+            zero_weight = (component['type'] == 'map2' and key in (
+                'q_n', 'q_dphi', 'q_v', 'acceleration_cost', 'steering_cost',
+                'steering_rate_cost', 'rho', 'terminal_weight', 'command_tracking_gain') and value == 0)
+            if kind is not bool and value <= 0 and not zero_weight and key not in ('max_speed', 'lookahead_offset', 'seed'):
                 raise ValueError(f'{name}.{key} must be positive')
+            if component['type'] == 'map2' and key == 'horizon_nodes' and value < 2:
+                raise ValueError('MAP2 horizon_nodes must be at least 2')
             if key == 'max_speed' and value < 0:
                 raise ValueError('max_speed cannot be negative')
             if component['type'] == 'map2' and key == 'max_speed' and value <= 0.1:

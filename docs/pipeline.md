@@ -45,7 +45,7 @@ avoidance paths. For an existing separately running localizer, launch only the
 controller with `ros2 launch control map2.launch.py track:=<name>`.
 That launch accepts `python_executable:=<path>` for a different solver environment;
 `ACADOS_SOURCE_DIR` can override the default `/opt/acados` installation.
-The analytic steering adapter and fixed soft reference corridor are experimental;
+The bicycle prediction and fixed soft reference corridor are experimental;
 startup and synthetic solve checks do not establish collision-free laps.
 Dependency setup follows the [acados installation instructions](https://docs.acados.org/installation/index.html)
 and [Python interface instructions](https://docs.acados.org/python_interface/index.html#installation).
@@ -327,3 +327,78 @@ Additional regression checks:
 ```bash
 ROS_DOMAIN_ID=65 python3 -m pytest src/perception/test/test_mapping_diagnostics.py src/perception/test/test_slam_mapping.py src/perception/test/test_slam_mapping_integration.py src/perception/test/test_save_map.py src/planning/test/test_centerline.py -q
 ```
+
+### MAP2 bicycle control and slow validation
+
+MAP2 now predicts `[progress, lateral error, heading error, speed, steering]`
+with acceleration and steering-rate inputs. Lateral velocity is not independently
+actuated. The speed target now integrates optimized acceleration with tracking anti-windup;
+steering uses the next predicted angle directly. Both remain checked/clamped by
+the node and benchmark gate. The historical validation below used the prior
+one-step speed interface; see `ws/src/control/MAP2_OFFLINE.md` for the correction,
+solve tracing, reconstructed-input cases and offline sensitivity testing.
+The model defaults to 0.5 m/s² acceleration and 2 m/s² deceleration, and uses the
+configured steering-rate and steering-angle bounds. It remains a kinematic model:
+steering state is estimated from the previous command, not measured wheel angle;
+actuator delay, tire slip and complete footprint clearance are not modeled.
+
+The simulator adapter config selects `use_imu_yaw_rate: false`. Without a native
+sensor/physics timestamp, integrating simulator gyro rate against arrival time
+can over-rotate odometry during slow physics. This mode integrates encoder travel
+and reported steering angle instead, without simulator pose, velocity, or IMU
+orientation feedback. It has bicycle-model error and is not a general gyro timing
+repair. Encoder speed remains averaged encoder travel per transport second;
+transport time must not be interpreted as physics time. The raw gyro and IMU
+interfaces are preserved. Restart the bridge to apply this configuration.
+
+A slow experiment preserving the existing safety checks:
+
+```bash
+ros2 run benchmark benchmark run --config map2 --run-id map2-bicycle-slow \
+  --set components.controller.params.speed_scale=0.1 \
+  --set components.controller.params.max_speed=0.5 \
+  --set experiment.laps=1 --set experiment.timeout_s=900.0 --analyze
+```
+
+This requests one excluded warmup crossing followed by one measured lap, using
+MCL and `porto_odom_trial`. The corridor remains a soft reference corridor rather
+than mapped track boundaries. The benchmark's collision/reset aborts and stop
+confirmation remain enabled. Legacy point-mass vendor code remains available for
+comparison; MAP2's ROS node now uses `control.map2_bicycle.BicycleMPC`.
+
+Validation on 2026-12-03: `map2-bicycle-slow-20261203T232729.199374Z`
+completed the excluded warmup crossing and one full measured lap on Porto, MCL,
+speed scale 0.1 and max speed 0.5 m/s, without a collision. The native measured
+lap time was 74.878 s and the benchmark confirmed `wheel_odom_rest_and_gate_inhibited`.
+The sealed run and offline report are preserved under `ws/benchmark_runs/`.
+The successful overrides are available as `--config map2_slow`. This is a single
+slow-speed validation, not evidence of stability at the original 3 m/s cap.
+
+Further Porto/MCL validation on 2026-12-03 used the same controller and odometry
+configuration, one excluded warmup crossing and one measured lap per run:
+
+| Speed scale | Command cap (m/s) | Native measured lap (s) | Collisions | Run ID |
+|---|---:|---:|---:|---|
+| 0.12 | 0.6 | 61.646 | 0 | `map2-bicycle-060-20261203T233603.262544Z` |
+| 0.4 | 2.0 | 24.604 | 0 | `map2-bicycle-200-20261203T234023.570183Z` |
+| 0.75 | 2.0 | 23.917 | 0 | `map2-bicycle-scale075-20261203T234412.314665Z` |
+
+Every run completed with `wheel_odom_rest_and_gate_inhibited`; no safety thresholds
+were relaxed. Command caps are not measured vehicle-speed bounds. These are single
+measured laps, not a repeatability or 3 m/s validation. Raw collections and reports
+remain under `ws/benchmark_runs/` and are not committed. Evaluation truth was used
+only offline. Existing restricted-telemetry reset detection and localization-gate
+initialization dependencies remain review debt; the default stack is not claimed
+to be ground-truth independent.
+
+Focused verification, from the sourced workspace root:
+
+```bash
+ROS_DOMAIN_ID=68 python3 -m pytest src/control/test/test_map2.py src/control/test/test_map2_node.py src/autodrive_bridge/test/test_adapter.py src/autodrive_bridge/test/test_wheel_odom.py -q
+ACADOS_SOURCE_DIR=/opt/acados LD_LIBRARY_PATH=/opt/acados/lib:$LD_LIBRARY_PATH /opt/map2_venv/bin/python3 -m pytest src/control/test/test_map2_bicycle.py -q
+```
+
+The focused suite passed 49 tests. The separate real-acados feasibility regression
+passed; it was run in the isolated solver environment rather than counted as a
+skip in ROS Python. Targeted symlink builds of `control`, `autodrive_bridge` and
+`benchmark` also passed.

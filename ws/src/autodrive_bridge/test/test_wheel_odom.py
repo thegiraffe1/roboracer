@@ -68,3 +68,11 @@ def test_gyro_gap_capped(node):
     frame(node, 1.0, 0.0, gyro=2.0)
     frame(node, 1.5, 0.1, gyro=2.0)     # 0.5 s stall at 2 rad/s
     assert node.yaw == pytest.approx(2.0 * node.max_gyro_dt)
+
+
+def test_distance_heading_is_independent_of_transport_clock(node):
+    node.use_imu = False
+    node.steering_cb(Float32(data=.2))
+    frame(node, 1., 0.)
+    frame(node, 3., .1, gyro=2.)
+    assert node.yaw == pytest.approx(.1 * math.tan(.2) / node.wheelbase)
