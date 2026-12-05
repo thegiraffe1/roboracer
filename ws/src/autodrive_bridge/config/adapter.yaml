@@ -24,4 +24,4 @@ wheel_odom:
     wheel_radius: 0.0585        # m; calibrated 2026-10-11: /odom speed matches /ground_truth/odom
     speed_window: 0.1           # s; speed is averaged over this window
     publish_tf: true            # TF odom -> base_link, as vesc_to_odom does; Cartographer adds map -> odom
-    use_imu_yaw_rate: true      # gyro yaw rate; the steering model under-reads turns by ~45%
+    use_imu_yaw_rate: false     # integrate encoder distance + steering; gyro has no physics-time stamp

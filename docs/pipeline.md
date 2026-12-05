@@ -288,3 +288,14 @@ Additional regression checks:
 ```bash
 ROS_DOMAIN_ID=65 python3 -m pytest src/perception/test/test_mapping_diagnostics.py src/perception/test/test_slam_mapping.py src/perception/test/test_slam_mapping_integration.py src/perception/test/test_save_map.py src/planning/test/test_centerline.py -q
 ```
+
+### Simulator odometry heading and transport time
+
+The simulator adapter config selects `use_imu_yaw_rate: false`. Without a native
+sensor/physics timestamp, integrating simulator gyro rate against arrival time
+can over-rotate odometry during slow physics. This mode integrates encoder travel
+and reported steering angle instead, without simulator pose, velocity, or IMU
+orientation feedback. It has bicycle-model error and is not a general gyro timing
+repair. Encoder speed remains averaged encoder travel per transport second;
+transport time must not be interpreted as physics time. The raw gyro and IMU
+interfaces are preserved. Restart the bridge to apply this configuration.
