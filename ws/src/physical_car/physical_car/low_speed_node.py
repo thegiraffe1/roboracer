@@ -111,7 +111,9 @@ class LowSpeedNode(Node):
     def fresh_stamp(self, key, msg):
         stamp = msg.header.stamp.sec*1_000_000_000+msg.header.stamp.nanosec
         age = (self.get_clock().now().nanoseconds-stamp)*1e-9
-        if not 0 <= age < self.timeout or stamp <= self.stamps.get(key, 0):
+        future_tolerance = 0.005 if key == 'scan' else 0.0
+        if not -future_tolerance <= age < self.timeout or stamp <= self.stamps.get(key, 0):
+        # if not 0 <= age < self.timeout or stamp <= self.stamps.get(key, 0):
             self.invalidate(key, 'stale, duplicate, future or regressed source stamp')
             return False
         self.stamps[key] = stamp

@@ -16,7 +16,7 @@
     speed_to_erpm_offset: 0.0
     steering_angle_to_servo_gain: -1.2135
     steering_angle_to_servo_offset: 0.5854
-    speed_limit: 0.5
+    speed_limit: 1.0
     joy_timeout: 0.2
     command_timeout: 0.2
 vesc_driver:
